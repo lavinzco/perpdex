@@ -196,9 +196,22 @@ def probe_entropy_post_only(
         ))
 
         if status == "UNEXPECTED_FILLED":
-            print(f"[WARNING] Entropy 第 {i+1} 轮远离盘口 5% 仍意外成交 (qty={fill_qty}, px={fill_px})，跳过撤单！", file=sys.stderr)
+            print(
+                f"[CRITICAL] Entropy 第 {i+1} 轮远离盘口 5% 仍意外成交 (qty={fill_qty}, px={fill_px})！停止后续挂单并尝试 IOC 平仓...",
+                file=sys.stderr,
+            )
+            if not dry_run and fill_qty and fill_qty > 0:
+                try:
+                    close_px = round(bid1 * 0.99, 2)
+                    c_resp = hl_exchange.order(
+                        coin, False, fill_qty, close_px, {"limit": {"tif": "Ioc"}}, reduce_only=True
+                    )
+                    print(f"[CRITICAL] Entropy 紧急平仓回执: {c_resp}，请务必登录网页端人工核对持仓！", file=sys.stderr)
+                except Exception as close_err:
+                    print(f"[CRITICAL] Entropy 紧急平仓失败 ({close_err})，请立即人工平仓！", file=sys.stderr)
+            break
 
-        # 未挂上（拒单 / 意外成交 / 异常）则不发撤单
+        # 未挂上（拒单 / 异常）则不发撤单
         if oid is None:
             time.sleep(0.5)
             continue
@@ -412,7 +425,6 @@ class LighterTradeFillWatcher:
         except asyncio.TimeoutError:
             return None, None, 0.0, "NO_FILL_TIMEOUT"
 
-        # 收到首笔成交后，若未满量再短暂等待同批次拆单回报
         deadline = time.monotonic() + grace_window
         while sum(x[2] for x in fills) < expected_qty * 0.9999:
             rem = deadline - time.monotonic()
@@ -470,7 +482,7 @@ async def _send_lighter_ioc(
     client_order_index: int,
     reduce_only: bool = False,
 ) -> tuple[int, int, float, float | None, float, str]:
-    """发一笔真实 Lighter IOC 单并等待成交回报。"""
+    """发一笔真实 Lighter 市价 IOC 单并等待成交回报（显式传入 DEFAULT_IOC_EXPIRY=0）。"""
     limit_px = ref_px * (1.003 if side == "BUY" else 0.997)
     base_amount = int(round(sz * (10 ** spec.size_decimals)))
     price_int = int(round(limit_px * (10 ** spec.price_decimals)))
@@ -485,6 +497,7 @@ async def _send_lighter_ioc(
         is_ask=(side == "SELL"),
         order_type=client.ORDER_TYPE_MARKET,
         time_in_force=client.ORDER_TIME_IN_FORCE_IMMEDIATE_OR_CANCEL,
+        order_expiry=client.DEFAULT_IOC_EXPIRY,
         reduce_only=reduce_only,
     )
     t_submit = time.time_ns()
@@ -509,7 +522,7 @@ async def probe_lighter_ioc_async(
     """
     Lighter IOC 探针：
     - 单笔名义最多 MAX_NOTIONAL_USD (50 USD)
-    - 实盘：买单未成交则跳过对应卖单；部分成交只平实际仓位；全部轮次结束后检查并尝试平掉残仓
+    - 实盘：买单未成交则跳过对应卖单；部分成交只平实际仓位；结束或异常时在 finally 中尝试平掉残仓
     """
     records: list[ProbeRecord] = []
     client = None
@@ -538,7 +551,7 @@ async def probe_lighter_ioc_async(
 
     client_oid_base = int(time.time()) * 1000
     seq = 0
-    net_open_qty = 0.0  # 跟踪本轮探针净持仓，用于结束前残仓清理
+    net_open_qty = 0.0
 
     try:
         for _ in range(pairs):
@@ -566,7 +579,6 @@ async def probe_lighter_ioc_async(
                 slippage_bps=calc_slippage_bps("BUY", ask1, fill_px), status=status,
             ))
 
-            # 实盘买单未成交 -> 跳过对应卖单，避免凭空开空仓
             if not dry_run and fill_qty <= 0:
                 await asyncio.sleep(3.0)
                 continue
@@ -597,31 +609,33 @@ async def probe_lighter_ioc_async(
                 slippage_bps=calc_slippage_bps("SELL", bid1, s_fill_px), status=s_status,
             ))
             await asyncio.sleep(3.0)
-
-        # --- 3) 20 轮结束后检查并处理剩余仓位 ---
+    finally:
+        # 无论正常结束还是中途异常，只要有未平多头敞口都尝试 reduce_only IOC 平仓
         min_step = 10 ** (-spec.size_decimals)
-        if not dry_run and net_open_qty >= min_step:
-            rem_sz = round(net_open_qty, spec.size_decimals)
-            print(f"[WARNING] Lighter 探针结束后仍有剩余多头敞口 {rem_sz} {spec.symbol}，尝试 reduce_only IOC 平仓...")
-            seq += 1
-            bid1, _ = get_best_bbo_fn(spec.market_id)
-            t_send, t_ack, submit_ms, f_px, f_qty, f_status = await _send_lighter_ioc(
-                client, watcher, spec, "SELL", rem_sz, bid1, client_oid_base + seq, reduce_only=True
-            )
-            net_open_qty = max(0.0, net_open_qty - f_qty)
-            records.append(ProbeRecord(
-                venue="lighter", account_tier=tier, symbol=spec.symbol,
-                action="IOC_FLATTEN", ts_send_ns=t_send, ts_ack_ns=t_ack,
-                latency_ms=(t_ack - t_send) / 1e6, submit_ack_ms=submit_ms,
-                ref_bbo_px=bid1, fill_px=f_px, fill_qty=f_qty,
-                slippage_bps=calc_slippage_bps("SELL", bid1, f_px), status=f_status,
-            ))
+        if not dry_run and client is not None and watcher is not None and net_open_qty >= min_step:
+            try:
+                rem_sz = round(net_open_qty, spec.size_decimals)
+                print(f"[WARNING] Lighter 结束时仍有剩余多头敞口 {rem_sz} {spec.symbol}，尝试 reduce_only IOC 平仓...")
+                seq += 1
+                bid1, _ = get_best_bbo_fn(spec.market_id)
+                t_send, t_ack, submit_ms, f_px, f_qty, f_status = await _send_lighter_ioc(
+                    client, watcher, spec, "SELL", rem_sz, bid1, client_oid_base + seq, reduce_only=True
+                )
+                net_open_qty = max(0.0, net_open_qty - f_qty)
+                records.append(ProbeRecord(
+                    venue="lighter", account_tier=tier, symbol=spec.symbol,
+                    action="IOC_FLATTEN", ts_send_ns=t_send, ts_ack_ns=t_ack,
+                    latency_ms=(t_ack - t_send) / 1e6, submit_ack_ms=submit_ms,
+                    ref_bbo_px=bid1, fill_px=f_px, fill_qty=f_qty,
+                    slippage_bps=calc_slippage_bps("SELL", bid1, f_px), status=f_status,
+                ))
+            except Exception as flatten_err:
+                print(f"[CRITICAL] Lighter 残仓平仓异常: {flatten_err}", file=sys.stderr)
             if net_open_qty >= min_step:
                 print(
-                    f"[CRITICAL] Lighter 残仓平仓未完全成交，仍可能剩余约 {net_open_qty:.6f} {spec.symbol}，请立即登录网页端人工核对！",
+                    f"[CRITICAL] Lighter 仍可能剩余约 {net_open_qty:.6f} {spec.symbol} 敞口，请立即登录网页端人工核对！",
                     file=sys.stderr,
                 )
-    finally:
         if watcher:
             await watcher.stop()
         if client and hasattr(client, "close"):
@@ -672,13 +686,19 @@ def summarize_and_save(records: list[ProbeRecord], dry_run: bool, failed_venues:
         groups.setdefault((r.venue, r.account_tier, r.action), []).append(r)
 
     for (venue, tier, action), grp in sorted(groups.items()):
-        lats = [x.latency_ms for x in grp]
-        subs = [x.submit_ack_ms for x in grp if x.submit_ack_ms is not None]
-        slips = [x.slippage_bps for x in grp if x.slippage_bps is not None]
-        lat_str = f"E2E P50={np.percentile(lats, 50):.1f}ms P95={np.percentile(lats, 95):.1f}ms"
-        sub_str = f" | Sub P50={np.percentile(subs, 50):.1f}ms" if subs else ""
-        slip_str = f" | Slip P50={np.percentile(slips, 50):.2f}bps P95={np.percentile(slips, 95):.2f}bps" if slips else ""
-        print(f"{venue:<11} [{tier:<8}] {action:<17} n={len(grp):<3} | {lat_str}{sub_str}{slip_str}")
+        err_cnt = sum(1 for x in grp if x.status.startswith(("SUBMIT_ERR:", "ERR:")))
+        valid = [x for x in grp if not x.status.startswith(("SUBMIT_ERR:", "ERR:"))]
+        if valid:
+            lats = [x.latency_ms for x in valid]
+            subs = [x.submit_ack_ms for x in valid if x.submit_ack_ms is not None]
+            slips = [x.slippage_bps for x in valid if x.slippage_bps is not None]
+            lat_str = f"E2E P50={np.percentile(lats, 50):.1f}ms P95={np.percentile(lats, 95):.1f}ms"
+            sub_str = f" | Sub P50={np.percentile(subs, 50):.1f}ms" if subs else ""
+            slip_str = f" | Slip P50={np.percentile(slips, 50):.2f}bps P95={np.percentile(slips, 95):.2f}bps" if slips else ""
+        else:
+            lat_str, sub_str, slip_str = "无有效提交/成交样本", "", ""
+        err_str = f" | ERR={err_cnt}" if err_cnt else ""
+        print(f"{venue:<11} [{tier:<8}] {action:<17} n={len(valid)}/{len(grp):<3} | {lat_str}{sub_str}{slip_str}{err_str}")
 
 
 def parse_args() -> argparse.Namespace:
@@ -699,7 +719,6 @@ def main() -> int:
     env_dry = os.environ.get("PERPDEX_DRY_RUN", "true").strip().lower()
     env_wants_live = env_dry in ("0", "false", "no")
 
-    # 双重授权判定：未请求实盘 -> 默认 DRY_RUN；仅单侧请求实盘 -> 拒绝退出且零发单
     if args.live and env_wants_live:
         if not ALLOW_LIVE:
             print("[ERROR] 代码内 ALLOW_LIVE=False，拒绝实盘运行。", file=sys.stderr)
@@ -729,6 +748,11 @@ def main() -> int:
             hl_exchange, hl_info, coin=args.coin, rounds=DEFAULT_ENTROPY_ROUNDS, dry_run=dry_run
         )
         all_records.extend(hl_recs)
+        if not dry_run:
+            if any(r.status == "UNEXPECTED_FILLED" for r in hl_recs):
+                failed_venues["entropy_hl"] = "触发 UNEXPECTED_FILLED，已中止并提示人工核对"
+            elif not any(r.status == "OK_RESTING" for r in hl_recs):
+                failed_venues["entropy_hl"] = "全部挂单均未成功进入盘口"
     except Exception as e:
         failed_venues["entropy_hl"] = str(e)
         print(f"[ERROR] Entropy 侧失败: {e}", file=sys.stderr)
@@ -747,6 +771,10 @@ def main() -> int:
             )
         )
         all_records.extend(lt_recs)
+        if not dry_run:
+            total_filled = sum((r.fill_qty or 0.0) for r in lt_recs)
+            if all(r.status.startswith("SUBMIT_ERR:") for r in lt_recs) or total_filled <= 0:
+                failed_venues["lighter"] = "全部提交失败或总成交量为 0"
     except Exception as e:
         failed_venues["lighter"] = str(e)
         print(f"[ERROR] Lighter 侧失败: {e}", file=sys.stderr)
