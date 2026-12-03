@@ -36,6 +36,20 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+async def run_shadow_matcher_loop(
+    matcher: ShadowMatcher,
+    stop_event: asyncio.Event,
+    interval_sec: float = 0.025,
+) -> None:
+    """独立并发协程：即使 FSM 阻塞在 CANCELING 750-1050ms 睡眠中，也能持续检测穿价竞态成交。"""
+    while not stop_event.is_set():
+        try:
+            await matcher.on_tick()
+        except Exception as exc:
+            logger.warning("ShadowMatcher 轮询异常: %s", exc)
+        await asyncio.sleep(interval_sec)
+
+
 async def main() -> int:
     args = parse_args()
 
@@ -59,12 +73,11 @@ async def main() -> int:
     )
     feed = DualBookFeed(symbol=lighter_spec.symbol, lighter_spec=lighter_spec)
 
-    def get_latest_lighter_bbo() -> BBO:
-        assert feed.lighter_bbo is not None
-        return feed.lighter_bbo
-
-    # 3. 初始化 Shadow 网关、状态机与纸上成交判定器
-    shadow_gw = ShadowGateway(get_latest_lighter_bbo=get_latest_lighter_bbo)
+    # 3. 初始化 Shadow 网关（注入双边 BBO 回调以支持真实 Alo 拒单）、状态机与并发成交判定器
+    shadow_gw = ShadowGateway(
+        get_latest_lighter_bbo=lambda: feed.lighter_bbo,
+        get_latest_entropy_bbo=lambda: feed.entropy_bbo,
+    )
     fsm = Path1FSM(
         risk_cfg=risk_cfg,
         gateway=shadow_gw,
@@ -86,9 +99,12 @@ async def main() -> int:
         try:
             loop.add_signal_handler(sig, stop_event.set)
         except NotImplementedError:
-            pass  # Windows 兼容
+            pass
 
     feed_task = asyncio.create_task(feed.run(), name="dual_book_feed")
+    matcher_task = asyncio.create_task(
+        run_shadow_matcher_loop(matcher, stop_event), name="shadow_matcher"
+    )
     fsm.start()
 
     start_ts = time.time()
@@ -119,8 +135,6 @@ async def main() -> int:
             e_bbo = feed.entropy_bbo
             l_bbo = feed.lighter_bbo
             if e_bbo is not None and l_bbo is not None:
-                # 先判定纸上穿价成交（覆盖 RESTING 与 CANCELING 竞态窗口），再驱动状态机
-                await matcher.on_tick()
                 await fsm.on_market_tick(
                     entropy_bbo=e_bbo,
                     lighter_bbo=l_bbo,
@@ -128,39 +142,43 @@ async def main() -> int:
                     desired_side=args.side,
                 )
 
-            # 每 60 秒打印一次运行摘要
+            # 每 60 秒打印一次运行摘要（新增 alo_rej 计数）
             if now - last_summary_ts >= 60.0:
                 last_summary_ts = now
                 e_str = f"{e_bbo.bid:.2f}/{e_bbo.ask:.2f}" if e_bbo else "N/A"
                 l_str = f"{l_bbo.bid:.2f}/{l_bbo.ask:.2f}" if l_bbo else "N/A"
                 logger.info(
-                    "[心跳] state=%s ws_ok=%s | entropy=%s lighter=%s | fills=(rest:%d, race:%d) | pnl=$%.4f",
+                    "[心跳] state=%s ws_ok=%s | entropy=%s lighter=%s | fills=(rest:%d, race:%d) alo_rej=%d | pnl=$%.4f",
                     fsm.state.name,
                     feed.ws_healthy,
                     e_str,
                     l_str,
                     matcher.resting_fills,
                     matcher.cancel_race_fills,
+                    shadow_gw.alo_rejections,
                     fsm.risk.state.realized_pnl_usd,
                 )
 
             await asyncio.sleep(0.05)  # 50ms 调度周期
     finally:
-        logger.info("正在关闭行情订阅并汇总结果...")
+        logger.info("正在关闭行情订阅与成交判定器并汇总结果...")
+        stop_event.set()
         feed.stop()
-        feed_task.cancel()
-        try:
-            await feed_task
-        except asyncio.CancelledError:
-            pass
+        for task in (matcher_task, feed_task):
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
         elapsed_min = (time.time() - start_ts) / 60.0
         logger.info(
-            "=== Shadow Mode 汇总 === 运行=%.1fmin | 最终状态=%s | 正常成交=%d | 撤单竞态成交=%d | 累计PnL=$%.4f | CSV=%s",
+            "=== Shadow Mode 汇总 === 运行=%.1fmin | 最终状态=%s | 正常成交=%d | 撤单竞态成交=%d | Alo拒单=%d | 累计PnL=$%.4f | CSV=%s",
             elapsed_min,
             fsm.state.name,
             matcher.resting_fills,
             matcher.cancel_race_fills,
+            shadow_gw.alo_rejections,
             fsm.risk.state.realized_pnl_usd,
             fsm.csv_path,
         )

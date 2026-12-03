@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum, auto
 from pathlib import Path
-from typing import Optional, Protocol
+from typing import Callable, Optional, Protocol, Tuple
 
 from .risk import RiskConfig, RiskGuard, verify_live_authorization
 
@@ -75,18 +75,33 @@ class ExecutionGateway(Protocol):
 class ShadowGateway:
     """
     DRY_RUN 纸面撮合网关：
-    基于东京 AWS 盘中实测基线注入真实延迟，严禁发送任何真实订单。
+    - 基于东京 AWS 盘中实测基线注入真实延迟，严禁发送任何真实订单。
+    - 已修复：挂单延迟结束后校验实时 Entropy BBO，穿价直接返回 Alo REJECTED。
     """
 
-    def __init__(self, get_latest_lighter_bbo) -> None:
+    def __init__(
+        self,
+        get_latest_lighter_bbo: Callable[[], Optional[BBO]],
+        get_latest_entropy_bbo: Callable[[], Optional[BBO]],
+    ) -> None:
         self._get_lighter_bbo = get_latest_lighter_bbo
+        self._get_entropy_bbo = get_latest_entropy_bbo
         self._pos_entropy = 0.0
         self._pos_lighter = 0.0
         self._seq = 0
+        self.alo_rejections = 0
 
     async def place_entropy_alo(self, side: str, price: float, qty: float) -> Tuple[str, Optional[str], float]:
         # 注入 ~400ms 挂单延迟（实测 P50=390.8ms, P95=472.4ms）
         await asyncio.sleep(random.uniform(0.35, 0.47))
+
+        # 真实 Post-Only (Alo) 校验：到达撮合引擎时若穿价，直接拒单
+        e_bbo = self._get_entropy_bbo()
+        if e_bbo is not None:
+            if (side == "BUY" and price >= e_bbo.ask) or (side == "SELL" and price <= e_bbo.bid):
+                self.alo_rejections += 1
+                return "REJECTED", None, 0.0
+
         self._seq += 1
         return "OK_RESTING", f"shadow_oid_{self._seq}", 0.0
 
@@ -102,7 +117,7 @@ class ShadowGateway:
         t0 = time.perf_counter()
         await asyncio.sleep(random.uniform(0.155, 0.195))
         # 用延迟后的真实盘口对手价模拟滑点
-        delayed_bbo: BBO = self._get_lighter_bbo()
+        delayed_bbo = self._get_lighter_bbo() or ref_bbo
         fill_px = delayed_bbo.ask if side == "BUY" else delayed_bbo.bid
         ref_px = ref_bbo.ask if side == "BUY" else ref_bbo.bid
         slip_bps = (
@@ -171,7 +186,7 @@ class Path1FSM:
     async def on_entropy_ws_fill(self, side: str, filled_qty: float, fill_px: float, lighter_bbo: BBO) -> None:
         """私有 WS 成交回调：处理 RESTING 正常成交与 CANCELING 竞态成交。"""
         if self.state == State.CANCELING:
-            # 撤单途中被成交：记录下来，由 CANCELING 退出时直接转入 HEDGING
+            # 撤单途中被成交：无锁写入缓冲区，由 _cancel_resting 退出时直接转入 HEDGING
             self._pending_fill = (side, filled_qty, fill_px)
             return
 
