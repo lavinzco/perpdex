@@ -48,7 +48,7 @@ class RiskConfig:
     toxic_cooldown_sec: float = 900.0      # 15 分钟冷却
     cancel_spike_ms: float = 1500.0
     cancel_spike_consecutive_limit: int = 2
-    max_single_hedge_slip_bps: float = 5.0
+    max_single_hedge_slip_bps: float = 10.0
 
     def __post_init__(self) -> None:
         if self.max_notional_usd > HARD_MAX_NOTIONAL_USD:
