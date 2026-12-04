@@ -76,7 +76,7 @@ class ShadowGateway:
     """
     DRY_RUN 纸面撮合网关：
     - 基于东京 AWS 盘中实测基线注入真实延迟，严禁发送任何真实订单。
-    - 已修复：挂单延迟结束后校验实时 Entropy BBO，穿价直接返回 Alo REJECTED。
+    - 挂单延迟结束后校验实时 Entropy BBO，穿价直接返回 Alo REJECTED。
     """
 
     def __init__(
@@ -216,7 +216,15 @@ class Path1FSM:
                 await self._emergency_flatten("UNHEDGED_TIMEOUT")
                 return
 
-            target_px = self.risk.compute_safe_quote_price(desired_side, lighter_bbo.bid, lighter_bbo.ask)
+            raw_target_px = self.risk.compute_safe_quote_price(
+                desired_side, lighter_bbo.bid, lighter_bbo.ask
+            )
+            # Post-Only 贴盘口 1 tick 钳位，防止高基差时段反复触发 Alo 拒单
+            target_px = self.risk.clamp_post_only_price(
+                desired_side, raw_target_px, entropy_bbo.bid, entropy_bbo.ask
+            )
+            if target_px <= 0:
+                return
             qty = round(self.risk.cfg.max_notional_usd / target_px, 4)
 
             if self.state == State.IDLE:
@@ -228,7 +236,7 @@ class Path1FSM:
                 await self._place_quote(desired_side, target_px, qty, lighter_bbo)
 
             elif self.state == State.RESTING and self.active_order is not None:
-                # 行情陈旧或触发改价死区 -> 进入 CANCELING
+                # 行情陈旧（>15s）或触发改价死区 -> 进入 CANCELING
                 stale = (
                     not ws_healthy
                     or (now_ms - entropy_bbo.ts_ms) > self.risk.cfg.stale_book_ms
@@ -345,4 +353,4 @@ class Path1FSM:
                 f"{fill.slippage_bps:.3f}",
                 f"{net_edge_bps:.3f}",
                 f"{pnl:.5f}",
-            ])
+            ]) 

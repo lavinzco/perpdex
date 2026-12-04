@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional, Tuple
 
 # 硬编码安全红线，禁止通过配置放大
@@ -28,7 +28,8 @@ class RiskConfig:
     max_net_exposure_usd: float = HARD_MAX_NOTIONAL_USD
 
     # L1: 事前报价与行情新鲜度
-    stale_book_ms: float = 500.0
+    stale_book_ms: float = 15000.0         # 放宽至 15s，避免盘口安静期被误杀回 IDLE
+    price_tick_size: float = 0.01          # MU price_decimals=2，用于 Alo 贴盘口 1 tick 钳位
     base_cushion_bps: float = 4.0          # 覆盖 1.1s 撤单漂移 + Lighter 2bps 滑点预留 + 目标利润
     lighter_slip_reserve_bps: float = 2.0
 
@@ -106,6 +107,21 @@ class RiskGuard:
         if side == "BUY":
             return lighter_bid * (1.0 - total_bps / 10_000.0)
         return lighter_ask * (1.0 + total_bps / 10_000.0)
+
+    def clamp_post_only_price(
+        self, side: str, target_px: float, entropy_bid: float, entropy_ask: float
+    ) -> float:
+        """
+        Post-Only (Alo) 贴盘口保护钳位：
+        - 买单最高只挂到 entropy_ask - tick_size，避免高基差时段反复吃 Alo 拒单；
+        - 卖单最低只挂到 entropy_bid + tick_size。
+        """
+        tick = self.cfg.price_tick_size
+        if side == "BUY":
+            clamped = min(target_px, entropy_ask - tick)
+        else:
+            clamped = max(target_px, entropy_bid + tick)
+        return round(clamped, 4)
 
     # ---------- L2: 事中改价死区 ----------
     def should_requote(self, current_quote_px: float, target_quote_px: float) -> bool:
