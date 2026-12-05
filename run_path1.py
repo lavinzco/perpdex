@@ -57,24 +57,14 @@ async def main() -> int:
     lighter_spec = await fetch_lighter_market_spec(args.symbol)
     logger.info("Lighter 规格就绪: %s", lighter_spec)
 
-    risk_cfg = RiskConfig(
-        symbol=lighter_spec.symbol,
-        max_notional_usd=args.notional,
-        max_net_exposure_usd=args.notional,
-        price_tick_size=10 ** (-lighter_spec.price_decimals),
-        base_cushion_bps=args.cushion_bps,
-        requote_hysteresis_bps=args.hysteresis_bps,
-        min_size_epsilon=10 ** (-lighter_spec.size_decimals),
-    )
     feed = DualBookFeed(symbol=lighter_spec.symbol, lighter_spec=lighter_spec)
 
     live_gw: Optional[LiveGateway] = None
     matcher: Optional[ShadowMatcher] = None
     bg_tasks = []
+    fsm_holder: list[Path1FSM] = []
 
     if is_live:
-        fsm_holder: list[Path1FSM] = []
-
         async def _on_live_fill(side: str, qty: float, px: float, l_bbo) -> None:
             if fsm_holder:
                 await fsm_holder[0].on_entropy_ws_fill(side, qty, px, l_bbo)
@@ -85,13 +75,36 @@ async def main() -> int:
             get_latest_lighter_bbo=lambda: feed.lighter_bbo,
             on_entropy_fill=_on_live_fill,
         )
-        await live_gw.connect_and_verify()
+        try:
+            await live_gw.connect_and_verify()
+        except Exception:
+            await live_gw.aclose()
+            raise
+        # 实盘残仓阈值跟双边共同精度，而不是仅 Lighter size_decimals。
+        min_size_epsilon = 10 ** (-live_gw.common_size_decimals)
+    else:
+        # Shadow 不构造 LiveGateway，也不读 HL meta / 密钥。
+        min_size_epsilon = 10 ** (-lighter_spec.size_decimals)
+
+    risk_cfg = RiskConfig(
+        symbol=lighter_spec.symbol,
+        max_notional_usd=args.notional,
+        max_net_exposure_usd=args.notional,
+        price_tick_size=10 ** (-lighter_spec.price_decimals),
+        base_cushion_bps=args.cushion_bps,
+        requote_hysteresis_bps=args.hysteresis_bps,
+        min_size_epsilon=min_size_epsilon,
+    )
+
+    if is_live:
+        assert live_gw is not None
         fsm = Path1FSM(risk_cfg=risk_cfg, gateway=live_gw, cli_live=True, out_dir=args.out_dir)
         fsm_holder.append(fsm)
     else:
         shadow_gw = ShadowGateway(
             get_latest_lighter_bbo=lambda: feed.lighter_bbo,
             get_latest_entropy_bbo=lambda: feed.entropy_bbo,
+            size_decimals=lighter_spec.size_decimals,
         )
         fsm = Path1FSM(risk_cfg=risk_cfg, gateway=shadow_gw, cli_live=False, out_dir=args.out_dir)
         matcher = ShadowMatcher(
@@ -177,6 +190,10 @@ async def main() -> int:
                     logger.warning("退出撤单异常: %s", exc)
             await live_gw.emergency_flatten_all()
             live_gw.stop()
+            try:
+                await live_gw.aclose()
+            except Exception as exc:
+                logger.warning("关闭 Lighter ApiClient 异常: %s", exc)
 
         feed.stop()
         for task in bg_tasks:

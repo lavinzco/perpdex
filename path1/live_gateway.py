@@ -7,7 +7,6 @@ import os
 import time
 from typing import Awaitable, Callable, Optional, Tuple
 
-import aiohttp
 import lighter
 import websockets
 from eth_account import Account
@@ -26,7 +25,8 @@ class LiveGateway:
     路径 1 实盘执行网关：
     - 密钥仅从当前终端进程环境变量读取，严禁落盘。
     - Hyperliquid: Info/Exchange 显式传入 perp_dexs=["io"]，强校验 Agent != 主账户地址。
-    - Lighter: 动态规格 + check_client() + IOC 显式 order_expiry=DEFAULT_IOC_EXPIRY(0) + WS 成交回报。
+    - 数量精度取 min(HL io szDecimals, Lighter size_decimals)，挂单、对冲与 FSM 共用。
+    - Lighter: 动态规格 + check_client() + AccountApi 持仓查询 + IOC 显式 order_expiry=DEFAULT_IOC_EXPIRY(0) + WS 成交回报。
     """
 
     def __init__(
@@ -60,6 +60,23 @@ class LiveGateway:
             )
         self._hl_account = hl_account
         self._hl_info = Info(hl_constants.MAINNET_API_URL, skip_ws=True, perp_dexs=["io"])
+        meta = self._hl_info.meta(dex="io")
+        hl_sz_decimals = None
+        for asset in meta.get("universe", []):
+            if asset.get("name") == self.entropy_coin:
+                hl_sz_decimals = int(asset["szDecimals"])
+                break
+        if hl_sz_decimals is None:
+            raise RuntimeError(f"Hyperliquid meta(dex='io') 未找到标的: {self.entropy_coin}")
+
+        self.hl_sz_decimals = hl_sz_decimals
+        self.common_size_decimals = min(self.hl_sz_decimals, self.spec.size_decimals)
+        logger.info(
+            "双边数量精度对齐: HL(%s)=%d, Lighter(%s)=%d -> 统一采用 %d 位小数",
+            self.entropy_coin, self.hl_sz_decimals,
+            self.spec.symbol, self.spec.size_decimals,
+            self.common_size_decimals,
+        )
         self._hl_exchange = Exchange(
             wallet,
             hl_constants.MAINNET_API_URL,
@@ -85,12 +102,21 @@ class LiveGateway:
             account_index=self._lt_account_index,
             api_private_keys={self._lt_api_key_index: lt_key},
         )
+        # AccountApi 替代手写 GET /api/v1/account。ApiClient 在构造时打开 aiohttp 会话，退出时由 aclose() 关闭。
+        self._lt_api_client = lighter.ApiClient(
+            configuration=lighter.Configuration(host=LIGHTER_REST_BASE)
+        )
+        self._lt_account_api = lighter.AccountApi(self._lt_api_client)
 
     async def connect_and_verify(self) -> None:
         err = self._lt_client.check_client()
         if err is not None:
             raise RuntimeError(f"Lighter SignerClient 校验失败: {err}")
         logger.info("LiveGateway 自检通过：HL Agent/主账户分离校验通过，Lighter SignerClient 校验通过")
+        pos_e, pos_l = await self.get_positions()
+        logger.info("启动仓位自检通过: HL=%s, Lighter=%s", pos_e, pos_l)
+        if abs(pos_e) > 0 or abs(pos_l) > 0:
+            raise RuntimeError(f"启动拦截：检测到非零初始仓位 HL={pos_e}, Lighter={pos_l}")
 
     async def run_private_streams(self) -> None:
         await asyncio.gather(
@@ -100,6 +126,13 @@ class LiveGateway:
 
     def stop(self) -> None:
         self._stop_event.set()
+
+    async def aclose(self) -> None:
+        """关闭 AccountApi 持有的 ApiClient。可重复调用。"""
+        client = getattr(self, "_lt_api_client", None)
+        self._lt_api_client = None
+        if client is not None:
+            await client.close()
 
     # ---------- Hyperliquid 私有成交 WS ----------
     async def _run_hl_user_fills_ws(self) -> None:
@@ -170,7 +203,7 @@ class LiveGateway:
     async def place_entropy_alo(self, side: str, price: float, qty: float) -> Tuple[str, Optional[str], float]:
         is_buy = side == "BUY"
         px = round(price, self.spec.price_decimals)
-        sz = round(qty, self.spec.size_decimals)
+        sz = round(qty, self.common_size_decimals)
 
         resp = await asyncio.to_thread(
             self._hl_exchange.order,
@@ -211,6 +244,8 @@ class LiveGateway:
             self._lighter_trade_queue.get_nowait()
 
         is_ask = side == "SELL"
+        # 数量先对齐到双边共同精度；整数化仍用 Lighter 自己的 size_decimals。
+        qty = round(qty, self.common_size_decimals)
         base_amount = int(round(qty * (10 ** self.spec.size_decimals)))
         # 50 bps 激进保护价确保市价 IOC 吃单
         prot_px = ref_bbo.bid * 0.995 if is_ask else ref_bbo.ask * 1.005
@@ -259,18 +294,17 @@ class LiveGateway:
         return 0.0
 
     async def _get_lighter_position(self) -> float:
-        url = f"{LIGHTER_REST_BASE}/api/v1/account?by=index&value={self._lt_account_index}"
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=5)) as resp:
-                resp.raise_for_status()
-                data = await resp.json()
-        accounts = data.get("accounts") or []
+        resp = await self._lt_account_api.account(
+            by="index", value=str(self._lt_account_index)
+        )
+        accounts = getattr(resp, "accounts", None) or []
         if not accounts:
             return 0.0
-        for p in accounts[0].get("positions", []):
-            if int(p.get("market_id", -1)) == self.spec.market_id:
-                sign = 1.0 if int(p.get("sign", 1)) >= 0 else -1.0
-                return sign * abs(float(p.get("position", 0.0)))
+        positions = getattr(accounts[0], "positions", None) or []
+        for p in positions:
+            if int(getattr(p, "market_id", -1)) == self.spec.market_id:
+                sign = 1.0 if int(getattr(p, "sign", 1)) >= 0 else -1.0
+                return sign * abs(float(getattr(p, "position", 0.0)))
         return 0.0
 
     async def emergency_flatten_all(self) -> None:
@@ -278,7 +312,8 @@ class LiveGateway:
         logger.warning("[EMERGENCY_FLATTEN] 开始核对并强平双边残仓...")
         try:
             pos_e = await self._get_hl_position()
-            if abs(pos_e) >= 10 ** (-self.spec.size_decimals):
+            flat_sz = round(abs(pos_e), self.common_size_decimals)
+            if flat_sz > 0 and abs(pos_e) >= 10 ** (-self.common_size_decimals):
                 is_buy = pos_e < 0
                 l_bbo = self._get_lighter_bbo()
                 ref = (l_bbo.ask * 1.01 if is_buy else l_bbo.bid * 0.99) if l_bbo else 0.0
@@ -287,18 +322,18 @@ class LiveGateway:
                         self._hl_exchange.order,
                         self.entropy_coin,
                         is_buy,
-                        round(abs(pos_e), self.spec.size_decimals),
+                        flat_sz,
                         round(ref, self.spec.price_decimals),
                         {"limit": {"tif": "Ioc"}},
                         True,  # reduce_only
                     )
-                    logger.warning("[EMERGENCY_FLATTEN] 已发送 HL reduce_only IOC 平仓 qty=%.4f", abs(pos_e))
+                    logger.warning("[EMERGENCY_FLATTEN] 已发送 HL reduce_only IOC 平仓 qty=%.4f", flat_sz)
         except Exception as exc:
             logger.error("[EMERGENCY_FLATTEN] HL 平仓异常: %s", exc)
 
         try:
             pos_l = await self._get_lighter_position()
-            if abs(pos_l) >= 10 ** (-self.spec.size_decimals):
+            if abs(pos_l) >= 10 ** (-self.common_size_decimals):
                 l_bbo = self._get_lighter_bbo()
                 if l_bbo is not None:
                     side = "BUY" if pos_l < 0 else "SELL"
