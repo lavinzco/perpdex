@@ -7,10 +7,12 @@ import signal
 import sys
 import time
 from pathlib import Path
+from typing import Optional
 
 from path1.feeds import DualBookFeed, fetch_lighter_market_spec
-from path1.fsm import BBO, Path1FSM, ShadowGateway, State
-from path1.risk import HARD_MAX_NOTIONAL_USD, RiskConfig
+from path1.fsm import Path1FSM, ShadowGateway, State
+from path1.live_gateway import LiveGateway
+from path1.risk import HARD_MAX_NOTIONAL_USD, RiskConfig, verify_live_authorization
 from path1.shadow_matcher import ShadowMatcher
 
 logging.basicConfig(
@@ -22,26 +24,23 @@ logger = logging.getLogger("path1.main")
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="perpdex 路径 1 Shadow/Paper 原型运行入口")
-    parser.add_argument("--symbol", default="MU", help="标的符号，默认 MU（对应 Entropy io:MU 与 Lighter MU）")
-    parser.add_argument("--side", choices=["BUY", "SELL"], default="BUY", help="单向测试挂单方向，默认 BUY")
-    parser.add_argument("--notional", type=float, default=50.0, help=f"单笔名义金额上限（硬上限 ${HARD_MAX_NOTIONAL_USD}）")
+    parser = argparse.ArgumentParser(description="perpdex 路径 1 Shadow / 实盘运行入口")
+    parser.add_argument("--symbol", default="MU", help="标的符号，默认 MU")
+    parser.add_argument("--side", choices=["BUY", "SELL"], default="BUY", help="挂单方向，默认 BUY")
+    parser.add_argument("--notional", type=float, default=50.0, help=f"单笔名义上限（硬上限 ${HARD_MAX_NOTIONAL_USD}）")
     parser.add_argument("--cushion-bps", type=float, default=4.0, help="L1 基础安全垫（bps），默认 4.0")
     parser.add_argument("--hysteresis-bps", type=float, default=1.8, help="L2 改价死区（bps），默认 1.8")
-    parser.add_argument("--strict-cross", action="store_true", default=True, help="严格打穿挂单价才判定成交（默认开启）")
-    parser.add_argument("--touch-fill", action="store_true", help="触价即判定成交（用于毒流压力测试，覆盖 --strict-cross）")
-    parser.add_argument("--duration-min", type=float, default=0.0, help="运行时长（分钟），0 表示持续运行直到 Ctrl+C")
-    parser.add_argument("--out-dir", type=Path, default=Path("."), help="纸面交易 CSV 输出目录")
-    parser.add_argument("--live", action="store_true", help="实盘开关（当前原型阶段未接入 LiveGateway，传入将拦截）")
+    parser.add_argument("--strict-cross", action="store_true", default=True, help="Shadow 严格穿价判定")
+    parser.add_argument("--touch-fill", action="store_true", help="Shadow 触价即成交")
+    parser.add_argument("--duration-min", type=float, default=0.0, help="运行时长（分钟），0 表示持续运行")
+    parser.add_argument("--out-dir", type=Path, default=Path("."), help="CSV 输出目录")
+    parser.add_argument("--live", action="store_true", help="实盘开关（需同时设置 PERPDEX_DRY_RUN=false）")
     return parser.parse_args()
 
 
 async def run_shadow_matcher_loop(
-    matcher: ShadowMatcher,
-    stop_event: asyncio.Event,
-    interval_sec: float = 0.025,
+    matcher: ShadowMatcher, stop_event: asyncio.Event, interval_sec: float = 0.025
 ) -> None:
-    """独立并发协程：即使 FSM 阻塞在 CANCELING 750-1050ms 睡眠中，也能持续检测穿价竞态成交。"""
     while not stop_event.is_set():
         try:
             await matcher.on_tick()
@@ -52,47 +51,53 @@ async def run_shadow_matcher_loop(
 
 async def main() -> int:
     args = parse_args()
+    is_live = verify_live_authorization(args.live)
 
-    if args.live:
-        logger.error("当前版本仅启用 DRY_RUN Shadow Mode，LiveGateway 尚未接入，已拦截实盘启动。")
-        return 2
-
-    # 1. 动态解析 Lighter 标的规格（严禁硬编码）
     logger.info("正在从 Lighter /api/v1/orderBookDetails 解析 %s 规格...", args.symbol)
     lighter_spec = await fetch_lighter_market_spec(args.symbol)
     logger.info("Lighter 规格就绪: %s", lighter_spec)
 
-    # 2. 初始化风控配置与双边行情订阅
     risk_cfg = RiskConfig(
         symbol=lighter_spec.symbol,
         max_notional_usd=args.notional,
         max_net_exposure_usd=args.notional,
+        price_tick_size=10 ** (-lighter_spec.price_decimals),
         base_cushion_bps=args.cushion_bps,
         requote_hysteresis_bps=args.hysteresis_bps,
         min_size_epsilon=10 ** (-lighter_spec.size_decimals),
     )
     feed = DualBookFeed(symbol=lighter_spec.symbol, lighter_spec=lighter_spec)
 
-    # 3. 初始化 Shadow 网关（注入双边 BBO 回调以支持真实 Alo 拒单）、状态机与并发成交判定器
-    shadow_gw = ShadowGateway(
-        get_latest_lighter_bbo=lambda: feed.lighter_bbo,
-        get_latest_entropy_bbo=lambda: feed.entropy_bbo,
-    )
-    fsm = Path1FSM(
-        risk_cfg=risk_cfg,
-        gateway=shadow_gw,
-        cli_live=False,
-        out_dir=args.out_dir,
-    )
-    strict_cross = not args.touch_fill
-    matcher = ShadowMatcher(
-        fsm=fsm,
-        shadow_gw=shadow_gw,
-        feed=feed,
-        strict_cross=strict_cross,
-    )
+    live_gw: Optional[LiveGateway] = None
+    matcher: Optional[ShadowMatcher] = None
+    bg_tasks = []
 
-    # 4. 优雅退出信号绑定
+    if is_live:
+        fsm_holder: list[Path1FSM] = []
+
+        async def _on_live_fill(side: str, qty: float, px: float, l_bbo) -> None:
+            if fsm_holder:
+                await fsm_holder[0].on_entropy_ws_fill(side, qty, px, l_bbo)
+
+        live_gw = LiveGateway(
+            symbol=lighter_spec.symbol,
+            lighter_spec=lighter_spec,
+            get_latest_lighter_bbo=lambda: feed.lighter_bbo,
+            on_entropy_fill=_on_live_fill,
+        )
+        await live_gw.connect_and_verify()
+        fsm = Path1FSM(risk_cfg=risk_cfg, gateway=live_gw, cli_live=True, out_dir=args.out_dir)
+        fsm_holder.append(fsm)
+    else:
+        shadow_gw = ShadowGateway(
+            get_latest_lighter_bbo=lambda: feed.lighter_bbo,
+            get_latest_entropy_bbo=lambda: feed.entropy_bbo,
+        )
+        fsm = Path1FSM(risk_cfg=risk_cfg, gateway=shadow_gw, cli_live=False, out_dir=args.out_dir)
+        matcher = ShadowMatcher(
+            fsm=fsm, shadow_gw=shadow_gw, feed=feed, strict_cross=(not args.touch_fill)
+        )
+
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -101,23 +106,25 @@ async def main() -> int:
         except NotImplementedError:
             pass
 
-    feed_task = asyncio.create_task(feed.run(), name="dual_book_feed")
-    matcher_task = asyncio.create_task(
-        run_shadow_matcher_loop(matcher, stop_event), name="shadow_matcher"
-    )
-    fsm.start()
+    bg_tasks.append(asyncio.create_task(feed.run(), name="dual_book_feed"))
+    if is_live and live_gw is not None:
+        bg_tasks.append(asyncio.create_task(live_gw.run_private_streams(), name="live_private_streams"))
+    elif matcher is not None:
+        bg_tasks.append(asyncio.create_task(run_shadow_matcher_loop(matcher, stop_event), name="shadow_matcher"))
 
+    fsm.start()
     start_ts = time.time()
     last_summary_ts = start_ts
     deadline_ts = (start_ts + args.duration_min * 60.0) if args.duration_min > 0 else None
 
+    mode_tag = "LIVE 实盘" if is_live else "SHADOW MODE"
     logger.info(
-        "[SHADOW MODE 启动] symbol=%s side=%s max_notional=$%.1f cushion=%.1fbps strict_cross=%s -> %s",
+        "[%s 启动] symbol=%s side=%s max_notional=$%.1f cushion=%.1fbps -> %s",
+        mode_tag,
         risk_cfg.symbol,
         args.side,
         risk_cfg.max_notional_usd,
         risk_cfg.base_cushion_bps,
-        strict_cross,
         fsm.csv_path,
     )
 
@@ -127,7 +134,6 @@ async def main() -> int:
             if deadline_ts is not None and now >= deadline_ts:
                 logger.info("达到预设运行时长 (%.1f 分钟)，准备退出。", args.duration_min)
                 break
-
             if fsm.state == State.HALTED:
                 logger.error("状态机已熔断停机: reason=%s", fsm.risk.state.halt_reason)
                 break
@@ -142,7 +148,6 @@ async def main() -> int:
                     desired_side=args.side,
                 )
 
-            # 每 60 秒打印一次运行摘要（新增 alo_rej 计数）
             if now - last_summary_ts >= 60.0:
                 last_summary_ts = now
                 e_str = f"{e_bbo.bid:.2f}/{e_bbo.ask:.2f}" if e_bbo else "N/A"
@@ -153,18 +158,28 @@ async def main() -> int:
                     feed.ws_healthy,
                     e_str,
                     l_str,
-                    matcher.resting_fills,
-                    matcher.cancel_race_fills,
-                    shadow_gw.alo_rejections,
+                    fsm.resting_fills,
+                    fsm.cancel_race_fills,
+                    fsm.gw.alo_rejections,
                     fsm.risk.state.realized_pnl_usd,
                 )
 
-            await asyncio.sleep(0.05)  # 50ms 调度周期
+            await asyncio.sleep(0.05)
     finally:
-        logger.info("正在关闭行情订阅与成交判定器并汇总结果...")
+        logger.info("正在收尾退出...")
         stop_event.set()
+        if is_live and live_gw is not None:
+            # 实盘退出前：先撤掉在途挂单，再强制核对并平掉双边残仓
+            if fsm.active_order is not None:
+                try:
+                    await live_gw.cancel_entropy_order(fsm.active_order.order_id)
+                except Exception as exc:
+                    logger.warning("退出撤单异常: %s", exc)
+            await live_gw.emergency_flatten_all()
+            live_gw.stop()
+
         feed.stop()
-        for task in (matcher_task, feed_task):
+        for task in bg_tasks:
             task.cancel()
             try:
                 await task
@@ -173,12 +188,13 @@ async def main() -> int:
 
         elapsed_min = (time.time() - start_ts) / 60.0
         logger.info(
-            "=== Shadow Mode 汇总 === 运行=%.1fmin | 最终状态=%s | 正常成交=%d | 撤单竞态成交=%d | Alo拒单=%d | 累计PnL=$%.4f | CSV=%s",
+            "=== %s 汇总 === 运行=%.1fmin | 最终状态=%s | 正常成交=%d | 撤单竞态成交=%d | Alo拒单=%d | 累计PnL=$%.4f | CSV=%s",
+            mode_tag,
             elapsed_min,
             fsm.state.name,
-            matcher.resting_fills,
-            matcher.cancel_race_fills,
-            shadow_gw.alo_rejections,
+            fsm.resting_fills,
+            fsm.cancel_race_fills,
+            fsm.gw.alo_rejections,
             fsm.risk.state.realized_pnl_usd,
             fsm.csv_path,
         )
