@@ -50,6 +50,7 @@ class HedgeFill:
 
 class ExecutionGateway(Protocol):
     alo_rejections: int
+    common_size_decimals: int
 
     async def place_entropy_alo(self, side: str, price: float, qty: float) -> Tuple[str, Optional[str], float]:
         ...
@@ -72,6 +73,7 @@ class ShadowGateway:
         self,
         get_latest_lighter_bbo: Callable[[], Optional[BBO]],
         get_latest_entropy_bbo: Callable[[], Optional[BBO]],
+        size_decimals: int = 4,
     ) -> None:
         self._get_lighter_bbo = get_latest_lighter_bbo
         self._get_entropy_bbo = get_latest_entropy_bbo
@@ -79,6 +81,8 @@ class ShadowGateway:
         self._pos_lighter = 0.0
         self._seq = 0
         self.alo_rejections = 0
+        # Shadow 不读 HL meta。精度来自 Lighter 规格（缺省 4，与原先 FSM round(..., 4) 一致）。
+        self.common_size_decimals = size_decimals
 
     async def place_entropy_alo(self, side: str, price: float, qty: float) -> Tuple[str, Optional[str], float]:
         await asyncio.sleep(random.uniform(0.35, 0.47))
@@ -206,7 +210,7 @@ class Path1FSM:
             )
             if target_px <= 0:
                 return
-            qty = round(self.risk.cfg.max_notional_usd / target_px, 4)
+            qty = round(self.risk.cfg.max_notional_usd / target_px, self.gw.common_size_decimals)
 
             if self.state == State.IDLE:
                 e_mid = 0.5 * (entropy_bbo.bid + entropy_bbo.ask)
