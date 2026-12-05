@@ -63,7 +63,6 @@ class DualBookFeed:
         self._lighter_connected = False
         self._stop_event = asyncio.Event()
 
-        # Lighter 本地 L2 簿（处理快照 + 增量更新）
         self._lighter_bids: Dict[float, float] = {}
         self._lighter_asks: Dict[float, float] = {}
 
@@ -80,7 +79,6 @@ class DualBookFeed:
             self._run_lighter_ws(),
         )
 
-    # ---------- Entropy (Hyperliquid HIP-3) ----------
     async def _run_entropy_ws(self) -> None:
         backoff = 1.0
         while not self._stop_event.is_set():
@@ -107,18 +105,22 @@ class DualBookFeed:
                         levels = data.get("levels")
                         if not levels or len(levels) < 2 or not levels[0] or not levels[1]:
                             continue
-                        best_bid = float(levels[0][0]["px"])
-                        best_ask = float(levels[1][0]["px"])
                         self.entropy_bbo = BBO(
-                            bid=best_bid, ask=best_ask, ts_ms=time.time() * 1000.0
+                            bid=float(levels[0][0]["px"]),
+                            ask=float(levels[1][0]["px"]),
+                            ts_ms=time.time() * 1000.0,
                         )
+
+                    if not self._stop_event.is_set():
+                        self._entropy_connected = False
+                        logger.warning("Entropy WS 对端正常关闭 (clean close)，1.0s 后重连")
+                        await asyncio.sleep(1.0)
             except Exception as exc:
                 self._entropy_connected = False
                 logger.warning("Entropy WS 断开 (%s)，%.1fs 后重连", exc, backoff)
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2.0, 15.0)
 
-    # ---------- Lighter L2 Order Book ----------
     async def _run_lighter_ws(self) -> None:
         backoff = 1.0
         channel = f"order_book/{self.lighter_spec.market_id}"
@@ -132,9 +134,7 @@ class DualBookFeed:
                     await ws.send(json.dumps({"type": "subscribe", "channel": channel}))
                     self._lighter_connected = True
                     backoff = 1.0
-                    logger.info(
-                        "Lighter WS 已连接并订阅 %s (%s)", channel, self.lighter_spec.symbol
-                    )
+                    logger.info("Lighter WS 已连接并订阅 %s (%s)", channel, self.lighter_spec.symbol)
 
                     async for raw in ws:
                         if self._stop_event.is_set():
@@ -150,6 +150,11 @@ class DualBookFeed:
                                 ask=min(self._lighter_asks.keys()),
                                 ts_ms=time.time() * 1000.0,
                             )
+
+                    if not self._stop_event.is_set():
+                        self._lighter_connected = False
+                        logger.warning("Lighter WS 对端正常关闭 (clean close)，1.0s 后重连")
+                        await asyncio.sleep(1.0)
             except Exception as exc:
                 self._lighter_connected = False
                 logger.warning("Lighter WS 断开 (%s)，%.1fs 后重连", exc, backoff)
