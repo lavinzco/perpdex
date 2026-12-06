@@ -26,7 +26,7 @@ class LiveGateway:
     - 密钥仅从当前终端进程环境变量读取，严禁落盘。
     - Hyperliquid: Info/Exchange 显式传入 perp_dexs=["io"]，强校验 Agent != 主账户地址。
     - 数量精度取 min(HL io szDecimals, Lighter size_decimals)，挂单、对冲与 FSM 共用。
-    - Lighter: 动态规格 + check_client() + AccountApi 持仓查询 + IOC 显式 order_expiry=DEFAULT_IOC_EXPIRY(0) + WS 成交回报。
+    - Lighter: 动态规格 + check_client() + 启动时 AccountApi 查一次仓（主循环只读成交维护的内存缓存）+ IOC 显式 order_expiry=DEFAULT_IOC_EXPIRY(0) + WS 成交回报。
     """
 
     def __init__(
@@ -46,6 +46,13 @@ class LiveGateway:
         self._stop_event = asyncio.Event()
         self._lighter_trade_queue: asyncio.Queue[dict] = asyncio.Queue()
         self._client_order_seq = int(time.time() * 1000) % 1_000_000_000
+        # 实盘仓位：启动 REST 播种一次，之后只由成交回报增量维护。50ms 主循环禁止再打 REST。
+        self._pos_entropy: float = 0.0
+        self._pos_lighter: float = 0.0
+        # oid -> 已计入 _pos_entropy 的数量。UNEXPECTED_FILLED 的订单回报与 userFills
+        # 是同一笔成交的两个入口，用它避免双计。见 _account_entropy_position。
+        self._hl_fill_qty_by_oid: dict[int, float] = {}
+        self._hl_fill_closed_oids: set[int] = set()
 
         # 1. 读取并校验 Hyperliquid 环境变量
         hl_secret = os.environ.get("HL_SECRET_KEY", "").strip()
@@ -113,10 +120,14 @@ class LiveGateway:
         if err is not None:
             raise RuntimeError(f"Lighter SignerClient 校验失败: {err}")
         logger.info("LiveGateway 自检通过：HL Agent/主账户分离校验通过，Lighter SignerClient 校验通过")
-        pos_e, pos_l = await self.get_positions()
-        logger.info("启动仓位自检通过: HL=%s, Lighter=%s", pos_e, pos_l)
-        if abs(pos_e) > 0 or abs(pos_l) > 0:
-            raise RuntimeError(f"启动拦截：检测到非零初始仓位 HL={pos_e}, Lighter={pos_l}")
+        # 启动时仅查一次 REST，确认双边初始 0 仓。之后 get_positions() 只读内存。
+        self._pos_entropy = await self._get_hl_position()
+        self._pos_lighter = await self._get_lighter_position()
+        logger.info("启动仓位自检通过: HL=%s, Lighter=%s", self._pos_entropy, self._pos_lighter)
+        if abs(self._pos_entropy) > 0 or abs(self._pos_lighter) > 0:
+            raise RuntimeError(
+                f"启动拦截：检测到非零初始仓位 HL={self._pos_entropy}, Lighter={self._pos_lighter}"
+            )
 
     async def run_private_streams(self) -> None:
         await asyncio.gather(
@@ -171,6 +182,10 @@ class LiveGateway:
                             l_bbo = self._get_lighter_bbo()
                             if qty > 0 and l_bbo is not None:
                                 logger.info("[LIVE HL FILL] side=%s qty=%.4f px=%.4f", side, qty, px)
+                                oid_raw = fill.get("oid")
+                                oid = int(oid_raw) if oid_raw is not None else None
+                                # 快照与非目标币已在上面跳过。这里只给真正送进 FSM 的成交入账。
+                                self._account_entropy_position(qty, side == "BUY", oid, cumulative=False)
                                 await self._on_entropy_fill(side, qty, px, l_bbo)
             except Exception as exc:
                 logger.warning("HL 私有 WS 断开 (%s)，%.1fs 后重连", exc, backoff)
@@ -228,7 +243,13 @@ class LiveGateway:
         if "resting" in st:
             return "OK_RESTING", str(st["resting"]["oid"]), 0.0
         if "filled" in st:
-            return "UNEXPECTED_FILLED", None, float(st["filled"].get("avgPx", px))
+            filled = st["filled"]
+            oid_raw = filled.get("oid")
+            oid = int(oid_raw) if oid_raw is not None else None
+            # FSM 在返回后、释放锁前就会 get_positions() 对账，必须在这里入账。
+            # 同一 oid 的 userFills 随后还会到，_account_entropy_position 会跳过重复累计。
+            self._account_entropy_position(sz, is_buy, oid, cumulative=True)
+            return "UNEXPECTED_FILLED", None, float(filled.get("avgPx", px))
 
         self.alo_rejections += 1
         logger.info("[LIVE ALO_REJECTED] side=%s px=%.4f resp=%s", side, px, st)
@@ -277,6 +298,9 @@ class LiveGateway:
         e2e_ms = (time.perf_counter() - t0) * 1000.0
         fill_px = float(tr.get("price", ref_bbo.bid if is_ask else ref_bbo.ask))
         filled_qty = float(tr.get("size", qty))
+        if filled_qty > 0:
+            # SELL/is_ask 减仓，BUY 加仓。成交队列只在这里消费，不会与别的路径双计。
+            self._pos_lighter += -filled_qty if is_ask else filled_qty
         ref_px = ref_bbo.bid if is_ask else ref_bbo.ask
         slip_bps = (
             ((ref_px - fill_px) / ref_px * 10_000.0)
@@ -285,10 +309,62 @@ class LiveGateway:
         )
         return HedgeFill(filled_qty=filled_qty, avg_price=fill_px, e2e_ms=e2e_ms, slippage_bps=slip_bps)
 
+    def _account_entropy_position(
+        self,
+        qty: float,
+        is_buy: bool,
+        oid: Optional[int],
+        *,
+        cumulative: bool,
+    ) -> None:
+        """把一笔 HL 成交计入 `_pos_entropy`，同一 oid 只计一次。
+
+        正常 RESTING / CANCEL_RACE 只走 userFills（incremental）。
+        UNEXPECTED_FILLED 的订单回报（cumulative = 整单 sz）与 userFills 会看到同一笔：
+        FSM 持锁调用 place_entropy_alo，返回后立刻对账，此时 WS 任务往往还没跑完，
+        所以必须在订单回报里先入账；userFills 若发现该 oid 已关闭则跳过。
+        若 WS 先到，这里只补 sz 与已入账数量的差额，再关闭 oid。
+        """
+        if qty <= 0:
+            return
+        if oid is None:
+            if cumulative:
+                logger.warning(
+                    "[LIVE ALO_FILLED] 订单回报缺少 oid，已按 sz=%.4f 计入内存仓位；"
+                    "若 userFills 再推同一笔将无法去重",
+                    qty,
+                )
+            self._pos_entropy += qty if is_buy else -qty
+            return
+
+        already = self._hl_fill_qty_by_oid.get(oid, 0.0)
+        if cumulative:
+            delta = qty - already
+            if delta > 1e-12:
+                self._pos_entropy += delta if is_buy else -delta
+                already += delta
+            self._hl_fill_closed_oids.add(oid)
+        else:
+            if oid in self._hl_fill_closed_oids:
+                logger.info(
+                    "[LIVE HL FILL] oid=%s 已由 UNEXPECTED_FILLED 入账，跳过内存仓位重复累计 qty=%.4f",
+                    oid,
+                    qty,
+                )
+                return
+            self._pos_entropy += qty if is_buy else -qty
+            already += qty
+
+        self._hl_fill_qty_by_oid.pop(oid, None)
+        self._hl_fill_qty_by_oid[oid] = already
+        while len(self._hl_fill_qty_by_oid) > 1024:
+            oldest = next(iter(self._hl_fill_qty_by_oid))
+            self._hl_fill_qty_by_oid.pop(oldest, None)
+            self._hl_fill_closed_oids.discard(oldest)
+
     async def get_positions(self) -> Tuple[float, float]:
-        pos_e = await self._get_hl_position()
-        pos_l = await self._get_lighter_position()
-        return pos_e, pos_l
+        """高频主循环直接读内存缓存，0 REST 请求，彻底避免触发 WAF。"""
+        return self._pos_entropy, self._pos_lighter
 
     async def _get_hl_position(self) -> float:
         state = await asyncio.to_thread(self._hl_info.user_state, self._hl_account, "io")
@@ -337,7 +413,16 @@ class LiveGateway:
             logger.error("[EMERGENCY_FLATTEN] HL 平仓异常: %s", exc)
 
         try:
-            pos_l = await self._get_lighter_position()
+            try:
+                pos_l = await self._get_lighter_position()
+            except Exception as rest_exc:
+                logger.warning(
+                    "[EMERGENCY_FLATTEN] Lighter REST 查仓失败 (%s)，降级使用本地内存仓位 %.4f",
+                    rest_exc,
+                    self._pos_lighter,
+                )
+                pos_l = self._pos_lighter
+
             if abs(pos_l) >= 10 ** (-self.common_size_decimals):
                 l_bbo = self._get_lighter_bbo()
                 if l_bbo is not None:
