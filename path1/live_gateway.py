@@ -137,16 +137,17 @@ class LiveGateway:
     # ---------- Hyperliquid 私有成交 WS ----------
     async def _run_hl_user_fills_ws(self) -> None:
         backoff = 1.0
+        user_addr = self._hl_account.lower()  # HL WS 必须小写，否则静默无推送
         while not self._stop_event.is_set():
             try:
                 async with websockets.connect(HL_WS_URL, ping_interval=20, ping_timeout=10) as ws:
                     sub = {
                         "method": "subscribe",
-                        "subscription": {"type": "userFills", "user": self._hl_account},
+                        "subscription": {"type": "userFills", "user": user_addr},
                     }
                     await ws.send(json.dumps(sub))
                     backoff = 1.0
-                    logger.info("HL 私有成交回报 WS 已连接 (%s)", self.entropy_coin)
+                    logger.info("HL 私有成交回报 WS 已连接 (user=%s, coin=%s)", user_addr, self.entropy_coin)
 
                     async for raw in ws:
                         if self._stop_event.is_set():
@@ -155,10 +156,14 @@ class LiveGateway:
                         if msg.get("channel") != "userFills":
                             continue
                         data = msg.get("data") or {}
+                        fills = data.get("fills", [])
                         if data.get("isSnapshot"):
+                            logger.info("HL userFills 初始快照已收到 (历史成交 %d 条)", len(fills))
                             continue
-                        for fill in data.get("fills", []):
-                            if fill.get("coin") != self.entropy_coin:
+                        for fill in fills:
+                            coin = str(fill.get("coin", ""))
+                            if coin.lower() != self.entropy_coin.lower():
+                                logger.info("[LIVE HL FILL IGNORED] coin=%s (expect %s)", coin, self.entropy_coin)
                                 continue
                             side = "BUY" if fill.get("side") == "B" else "SELL"
                             qty = float(fill.get("sz", 0.0))
